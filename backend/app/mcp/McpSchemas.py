@@ -11,6 +11,20 @@ class McpCallerContext(BaseModel):
     actor_id: str
     role: str
     client_name: str = "WorkBuddyAI"
+    user_id: int | None = None
+    username: str | None = None
+    name: str | None = None
+    session_expires_at: int | None = None
+    auth_source: str = "session"
+
+
+class McpPermissionItem(BaseModel):
+    """Role-scoped permission description for MCP consent cards."""
+
+    code: str
+    label: str
+    description: str
+    allowed: bool
 
 
 class CandidateProfileResponse(BaseModel):

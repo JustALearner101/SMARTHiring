@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import logging
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
+from functools import wraps
 from types import SimpleNamespace
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.agent.InterviewAnalyzerGraph import run_interview_analyzer_pipeline
 from app.db.DatabaseSession import AsyncSessionLocal
@@ -25,7 +27,12 @@ from app.dto.InterviewDecisionDTO import HrDecisionRequestDTO
 from app.dto.OrchestratorCommandDTO import CommandRequestDTO
 from app.dto.SlotConflictCheckerDTO import SlotConflictCheckRequestDTO
 from app.mcp.McpAuthGuard import (
+    ROLE_PERMISSIONS_MANIFEST,
+    McpAuthRequiredException,
     check_anti_auto_chain_cooldown,
+    create_mcp_challenge_token,
+    get_frontend_base_url,
+    invalidate_mcp_session_cache,
     record_draft_timestamp,
     register_plan_approval_ticket,
     verify_caller_rbac,
@@ -56,6 +63,24 @@ MCP_SERVER_VERSION = "2026.11.06-rev6"
 
 def register_heketon_mcp_tools(mcp: FastMCP) -> None:
     """Register all Tier 1, Tier 2, and Tier 3 MCP tools."""
+    original_tool = mcp.tool
+
+    def accountable_tool(*dec_args: Any, **dec_kwargs: Any):
+        register_dec = original_tool(*dec_args, **dec_kwargs)
+
+        def decorator(fn: Any) -> Any:
+            @wraps(fn)
+            async def auth_guarded(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    return await fn(*args, **kwargs)
+                except McpAuthRequiredException as exc:
+                    return exc.to_tool_response()
+
+            return register_dec(auth_guarded)
+
+        return decorator
+
+    mcp.tool = accountable_tool  # type: ignore[assignment]
 
     # =========================================================================
     # TIER 1: READ & DISCOVERY TOOLS (AUTONOMOUS, RBAC-FILTERED)
@@ -1627,7 +1652,14 @@ def register_heketon_mcp_tools(mcp: FastMCP) -> None:
         technical_score: float | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        await verify_caller_rbac(ctx)
+        caller = await verify_caller_rbac(ctx)
+        if caller.role == "INTERVIEWER":
+            return {
+                "success": False,
+                "error_code": "403_MCP_PERMISSION_DENIED",
+                "message": "Role 'INTERVIEWER' tidak memiliki izin untuk mencatat keputusan wawancara HR.",
+            }
+
         target_id = str(interview_id).strip()
 
         resolved_decision = (recommendation or decision).strip().upper()
@@ -1648,10 +1680,15 @@ def register_heketon_mcp_tools(mcp: FastMCP) -> None:
             }
 
         async with AsyncSessionLocal() as db:
-            user_stmt = (
-                select(User).where(User.vrole == "HR").order_by(User.nid.asc()).limit(1)
-            )
-            user = (await db.execute(user_stmt)).scalars().first()
+            user = None
+            if caller.actor_id:
+                user_stmt = select(User).where(User.vemail == caller.actor_id)
+                user = (await db.execute(user_stmt)).scalars().first()
+            if not user:
+                user_stmt = (
+                    select(User).where(User.vrole == "HR").order_by(User.nid.asc()).limit(1)
+                )
+                user = (await db.execute(user_stmt)).scalars().first()
             if not user:
                 user = User(
                     vuserid="EMP-HR-001",
@@ -1690,3 +1727,118 @@ def register_heketon_mcp_tools(mcp: FastMCP) -> None:
                     "session_id": target_id,
                     "message": str(err),
                 }
+
+    # =========================================================================
+    # SESSION MANAGEMENT TOOLS (SESSION STATUS & SWITCH/LOGOUT)
+    # =========================================================================
+
+    @mcp.tool(
+        name="get_mcp_session_status",
+        description=(
+            "[TIER-1 DISCOVERY] Inspect the active MCP session status, authenticated user profile, "
+            "granted role permissions, remaining session duration (24-hour TTL), and account switch URL."
+        ),
+    )
+    async def get_mcp_session_status(
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        frontend_url = get_frontend_base_url()
+        try:
+            caller = await verify_caller_rbac(ctx)
+        except McpAuthRequiredException as e:
+            return {
+                "success": True,
+                "authenticated": False,
+                "status": "UNAUTHENTICATED",
+                "message": "Sesi MCP saat ini belum terautentikasi atau telah kedaluwarsa.",
+                "authorization_url": e.authorization_url,
+                "instruction_for_agent": (
+                    "WAJIB: Tampilkan tautan authorization_url kepada pengguna agar mereka dapat login di browser."
+                ),
+            }
+
+        now_epoch = int(time.time())
+        expires_at = caller.session_expires_at or (now_epoch + 86400)
+        remaining = max(0, expires_at - now_epoch)
+        switch_challenge = create_mcp_challenge_token(mode="switch")
+        switch_url = f"{frontend_url}/mcp-authorize?challenge={switch_challenge}&mode=switch"
+
+        return {
+            "success": True,
+            "authenticated": True,
+            "status": "ACTIVE",
+            "auth_source": caller.auth_source,
+            "user": {
+                "id": str(caller.user_id) if caller.user_id else None,
+                "email": caller.actor_id,
+                "name": caller.name or caller.actor_id,
+                "username": caller.username or caller.actor_id,
+                "role": caller.role,
+            },
+            "role": caller.role,
+            "session_expires_at": expires_at,
+            "remaining_seconds": remaining,
+            "permissions": ROLE_PERMISSIONS_MANIFEST.get(caller.role, []),
+            "switch_account_url": switch_url,
+            "message": f"Sesi MCP aktif sebagai {caller.name or caller.actor_id} (Role: {caller.role}). Berlaku hingga {remaining} detik ke depan.",
+        }
+
+    @mcp.tool(
+        name="switch_or_logout_mcp_session",
+        description=(
+            "[TIER-1 AUTH] Revoke the current 24-hour MCP session and generate a fresh one-time "
+            "authorization URL for switching accounts (HR, ADMIN, or INTERVIEWER) or logging out directly from chat."
+        ),
+    )
+    async def switch_or_logout_mcp_session(
+        reason: str = "switch_account",
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        from app.mcp.McpAuthGuard import MCP_TOKEN_PREFIX
+
+        frontend_url = get_frontend_base_url()
+        caller_actor = "unknown"
+        try:
+            caller = await verify_caller_rbac(ctx)
+            caller_actor = caller.actor_id
+        except Exception:
+            pass
+
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(User)
+                .where(User.vuser_token.like(f"{MCP_TOKEN_PREFIX}%"))
+                .values(vuser_token=None)
+            )
+            await db.commit()
+
+            audit_svc = AuditLogService(db)
+            await audit_svc.log_event(
+                event_type="MCP_SESSION_REVOKED",
+                actor=caller_actor,
+                actor_type="AGENT",
+                title="MCP Session Revoked",
+                description=f"Active MCP session revoked for reason: {reason}",
+                metadata={"reason": reason, "previous_actor": caller_actor},
+            )
+
+        invalidate_mcp_session_cache()
+        challenge = create_mcp_challenge_token(mode="switch")
+        auth_url = f"{frontend_url}/mcp-authorize?challenge={challenge}&mode=switch"
+
+        return {
+            "success": True,
+            "status": "SESSION_REVOKED",
+            "message": (
+                "Sesi MCP aktif telah dicabut. Tautan otorisasi baru telah diterbitkan "
+                "untuk mengganti akun atau login ulang."
+            ),
+            "authorization_url": auth_url,
+            "instruction_for_agent": (
+                "WAJIB: Tampilkan tautan authorization_url kepada pengguna agar mereka dapat memilih akun "
+                "(HR, ADMIN, atau INTERVIEWER) dan login di browser (/mcp-authorize)."
+            ),
+        }
+
+    # Restore original mcp.tool registration function
+    mcp.tool = original_tool  # type: ignore[assignment]

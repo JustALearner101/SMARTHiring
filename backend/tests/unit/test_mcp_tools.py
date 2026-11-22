@@ -6,18 +6,25 @@ File: backend/tests/unit/test_mcp_tools.py
 import json
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select, text
 
 from app.db.DatabaseSession import AsyncSessionLocal
+from app.dto.AuthDTO import McpAuthorizeRequestDTO
+from app.exception.CustomException import BadRequestException
 from app.mcp.McpAuthGuard import (
     _PLAN_DRAFT_TIMESTAMPS_MS,
+    MCP_TOKEN_PREFIX,
     MIN_APPROVAL_COOLDOWN_MS,
     check_anti_auto_chain_cooldown,
+    invalidate_mcp_session_cache,
     record_draft_timestamp,
+    set_enforce_mcp_auth_in_tests,
     verify_caller_rbac,
 )
 from app.mcp.McpServer import heketon_mcp
 from app.model.OrchestrationModel import CalendarEvent
+from app.model.UserModel import User
+from app.service.AuthService import AuthService
 
 
 def _parse_tool_result(res) -> dict:
@@ -372,8 +379,6 @@ async def test_mcp_resources_reading():
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
-
 from app.model.FollowupModel import FollowupPlan
 from app.model.OrchestrationModel import NegotiationThread
 from app.service.ActionPlanService import ActionPlanService
@@ -511,3 +516,149 @@ async def test_triage_reply_unknown_thread_returns_404():
     res = _parse_tool_result(raw)
     assert res["success"] is False
     assert res["error_code"] == "404_THREAD_NOT_FOUND"
+
+
+# =============================================================================
+# Component 5: Tests for Browser-Based MCP Auth, Consent, and Session Scoping
+# =============================================================================
+
+
+@pytest.mark.asyncio
+async def test_mcp_browser_auth_flow():
+    """Verify challenge generation, browser authorization, role binding, and replay protection."""
+    set_enforce_mcp_auth_in_tests(True)
+    try:
+        # 1. Clear any active session in PostgreSQL and memory cache
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                text("UPDATE tblm_user SET vuser_token = NULL WHERE vuser_token LIKE :pfx"),
+                {"pfx": f"{MCP_TOKEN_PREFIX}%"},
+            )
+            await db.commit()
+            invalidate_mcp_session_cache()
+
+        # 2. Unauthenticated tool call should intercept with challenge URL
+        raw = await heketon_mcp.call_tool("get_operational_rules", {})
+        res = _parse_tool_result(raw)
+        assert res.get("status") in ("MCP_AUTH_REQUIRED", "AUTHENTICATION_REQUIRED")
+        assert "/mcp-authorize?challenge=" in res.get("authorization_url", "")
+        challenge = res.get("challenge")
+        assert challenge is not None and len(challenge) > 20
+
+        # 3. Inspect challenge without consuming it
+        async with AsyncSessionLocal() as db:
+            auth_svc = AuthService(db)
+            info = await auth_svc.inspect_mcp_challenge(challenge)
+            assert info.challenge == challenge
+            assert info.ttl_seconds > 0
+
+            # 4. Authorize session as HR Lead
+            stmt = select(User).where(User.vrole == "HR", User.vstatus == "ACTIVE").limit(1)
+            hr_user = (await db.execute(stmt)).scalars().first()
+            assert hr_user is not None
+
+            auth_res = await auth_svc.authorize_mcp_session(
+                current_user=hr_user,
+                dto=McpAuthorizeRequestDTO(challenge=challenge, target_role="HR"),
+            )
+            assert auth_res.success is True
+            assert auth_res.role == "HR"
+            assert len(auth_res.granted_permissions) > 0
+
+        # 5. Subsequent tool call should now succeed seamlessly
+        raw_auth = await heketon_mcp.call_tool("get_operational_rules", {})
+        res_auth = _parse_tool_result(raw_auth)
+        assert "working_hours" in res_auth or "policy_id" in res_auth or "office_code" in res_auth
+
+        # 6. Replay attack verification: consuming the same challenge again must raise BadRequestException
+        async with AsyncSessionLocal() as db:
+            auth_svc = AuthService(db)
+            with pytest.raises(BadRequestException):
+                await auth_svc.authorize_mcp_session(
+                    current_user=hr_user,
+                    dto=McpAuthorizeRequestDTO(challenge=challenge, target_role="HR"),
+                )
+
+        # 7. Check session status via MCP tool
+        status_raw = await heketon_mcp.call_tool("get_mcp_session_status", {})
+        status_res = _parse_tool_result(status_raw)
+        assert status_res.get("authenticated") is True
+        assert status_res.get("role") == "HR"
+
+        # 8. Test session logout via MCP tool
+        logout_raw = await heketon_mcp.call_tool("switch_or_logout_mcp_session", {"action": "logout"})
+        logout_res = _parse_tool_result(logout_raw)
+        assert logout_res.get("status") in ("LOGGED_OUT", "SESSION_REVOKED")
+
+        status_raw_after = await heketon_mcp.call_tool("get_mcp_session_status", {})
+        status_res_after = _parse_tool_result(status_raw_after)
+        assert status_res_after.get("authenticated") is False
+
+    finally:
+        # Reset test enforcement so subsequent unit tests use standard fallback
+        set_enforce_mcp_auth_in_tests(False)
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                text("UPDATE tblm_user SET vuser_token = NULL WHERE vuser_token LIKE :pfx"),
+                {"pfx": f"{MCP_TOKEN_PREFIX}%"},
+            )
+            await db.commit()
+            invalidate_mcp_session_cache()
+
+
+@pytest.mark.asyncio
+async def test_mcp_interviewer_role_scoping():
+    """Verify that INTERVIEWER role restricts HR-only tools (e.g. record_interview_decision)."""
+    set_enforce_mcp_auth_in_tests(True)
+    try:
+        # Clear existing session
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                text("UPDATE tblm_user SET vuser_token = NULL WHERE vuser_token LIKE :pfx"),
+                {"pfx": f"{MCP_TOKEN_PREFIX}%"},
+            )
+            await db.commit()
+            invalidate_mcp_session_cache()
+
+            # Generate fresh challenge and authorize as INTERVIEWER
+            auth_svc = AuthService(db)
+            ch_info = await auth_svc.generate_mcp_challenge("TestAgent")
+            stmt = select(User).where(User.vrole == "INTERVIEWER", User.vstatus == "ACTIVE").limit(1)
+            interviewer_user = (await db.execute(stmt)).scalars().first()
+            assert interviewer_user is not None
+
+            await auth_svc.authorize_mcp_session(
+                current_user=interviewer_user,
+                dto=McpAuthorizeRequestDTO(challenge=ch_info.challenge, target_role="INTERVIEWER"),
+            )
+
+        # 1. Verify session status reflects INTERVIEWER permissions
+        status_raw = await heketon_mcp.call_tool("get_mcp_session_status", {})
+        status_res = _parse_tool_result(status_raw)
+        assert status_res.get("authenticated") is True
+        assert status_res.get("role") == "INTERVIEWER"
+
+        # 2. Calling HR-only decision recording tool should be denied
+        raw_dec = await heketon_mcp.call_tool(
+            "record_interview_decision",
+            {
+                "session_id": "1",
+                "candidate_id": "1",
+                "final_decision": "ADVANCE",
+                "notes": "Unauthorized attempt by interviewer",
+            },
+        )
+        res_dec = _parse_tool_result(raw_dec)
+        assert res_dec.get("success") is False
+        assert res_dec.get("error_code") in ("403_MCP_PERMISSION_DENIED", "INTERVIEWER_ACCESS_DENIED")
+
+    finally:
+        set_enforce_mcp_auth_in_tests(False)
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                text("UPDATE tblm_user SET vuser_token = NULL WHERE vuser_token LIKE :pfx"),
+                {"pfx": f"{MCP_TOKEN_PREFIX}%"},
+            )
+            await db.commit()
+            invalidate_mcp_session_cache()
+

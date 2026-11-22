@@ -8,6 +8,11 @@ export const API_ENDPOINTS = {
   AUTH_LOGIN: "/auth/login",
   AUTH_ME: "/auth/me",
   AUTH_USERS: "/auth/users",
+  AUTH_MCP_CHALLENGE: "/auth/mcp/challenge",
+  AUTH_MCP_CHALLENGE_INSPECT: "/auth/mcp/challenge/inspect",
+  AUTH_MCP_STATUS: "/auth/mcp/status",
+  AUTH_MCP_AUTHORIZE: "/auth/mcp/authorize",
+  AUTH_MCP_LOGOUT: "/auth/mcp/logout",
 
   // Master data
   CANDIDATES: "/candidates",

@@ -124,3 +124,34 @@ app.include_router(notification_router, prefix=settings.API_V1_STR)
 # Mount Heketon Model Context Protocol (MCP) Streamable HTTP / SSE endpoint (/mcp)
 mount_mcp_on_fastapi(app)
 
+
+# =============================================================================
+# OAuth 2.1 RFC 8414 Discovery & Root Endpoints
+# =============================================================================
+
+
+@app.get("/.well-known/oauth-authorization-server", tags=["Authentication"])
+async def oauth_authorization_server_metadata():
+    """RFC 8414 OAuth 2.0 Authorization Server Metadata."""
+    return {
+        "issuer": "heketon-mcp-server",
+        "authorization_endpoint": f"{settings.API_V1_STR}/auth/oauth/authorize",
+        "token_endpoint": f"{settings.API_V1_STR}/auth/oauth/token",
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code"],
+        "code_challenge_methods_supported": ["S256", "plain"],
+        "scopes_supported": ["hr", "admin", "interviewer"],
+        "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+    }
+
+
+@app.get("/.well-known/oauth-protected-resource", tags=["Authentication"])
+async def oauth_protected_resource_metadata():
+    """RFC 9728 OAuth 2.0 Protected Resource Metadata for FastMCP Clients."""
+    return {
+        "resource": "/mcp",
+        "authorization_servers": ["heketon-mcp-server"],
+        "scopes_supported": ["hr", "admin", "interviewer"],
+    }
+
+
